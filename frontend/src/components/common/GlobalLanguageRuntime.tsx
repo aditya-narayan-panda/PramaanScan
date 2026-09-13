@@ -5,13 +5,82 @@ import { useLanguage } from "@/context/LanguageContext";
 const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "TEXTAREA", "INPUT"]);
 const technical = /^(https?:\/\/|www\.|mailto:|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}$|[0-9a-f]{16,}$|[A-Z0-9_-]{10,}$)/i;
 
+// Translations are the same for every visitor, so persisting them locally
+// means a page only ever needs to hit the backend the *first* time a piece
+// of text is seen in a given language - every reload and every later switch
+// back to that language after that is instant, straight from disk.
+const STORAGE_KEY = "pramaanscan-translation-cache-v1";
+const BATCH_SIZE = 100;
+const BATCH_CONCURRENCY = 4;
+
+function loadPersistedCache(): Map<string, string> {
+  const map = new Map<string, string>();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as Record<string, Record<string, string>>;
+    Object.entries(parsed).forEach(([lang, dict]) => {
+      Object.entries(dict).forEach(([original, translated]) => map.set(`${lang}:${original}`, translated));
+    });
+  } catch {
+    // Corrupt or unavailable storage - fall back to an empty cache.
+  }
+  return map;
+}
+
+function persistLanguageCache(language: string, cache: Map<string, string>) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const all = raw ? (JSON.parse(raw) as Record<string, Record<string, string>>) : {};
+    const dict: Record<string, string> = {};
+    const prefix = `${language}:`;
+    cache.forEach((value, key) => {
+      if (key.startsWith(prefix)) dict[key.slice(prefix.length)] = value;
+    });
+    all[language] = dict;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // Quota exceeded or storage disabled - translation still works, just
+    // won't be cached across reloads.
+  }
+}
+
+// Fetch all the missing batches with a handful of requests in flight at
+// once instead of awaiting one batch at a time - cuts wall-clock time
+// roughly by the concurrency factor on a page with lots of new text.
+async function fetchMissing(
+  missing: string[],
+  language: string,
+  cache: Map<string, string>,
+  isStale: () => boolean,
+) {
+  const batches: string[][] = [];
+  for (let i = 0; i < missing.length; i += BATCH_SIZE) batches.push(missing.slice(i, i + BATCH_SIZE));
+
+  let cursor = 0;
+  async function worker() {
+    while (cursor < batches.length) {
+      if (isStale()) return;
+      const batch = batches[cursor++];
+      try {
+        const translated = await translateTexts(batch, language);
+        batch.forEach((original, index) => cache.set(`${language}:${original}`, translated[index] ?? original));
+      } catch {
+        batch.forEach((original) => cache.set(`${language}:${original}`, original));
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(BATCH_CONCURRENCY, batches.length) }, worker));
+}
+
 export function GlobalLanguageRuntime() {
   const { language } = useLanguage();
   const languageRef = useRef(language);
   const translating = useRef(false);
   const textOriginals = useRef(new WeakMap<Text, string>());
   const attrOriginals = useRef(new WeakMap<Element, Map<string, string>>());
-  const cache = useRef(new Map<string, string>());
+  const cache = useRef<Map<string, string> | null>(null);
+  if (cache.current === null) cache.current = loadPersistedCache();
 
   useEffect(() => {
     languageRef.current = language;
@@ -55,20 +124,14 @@ export function GlobalLanguageRuntime() {
         }
 
         const unique = [...new Set(originals)];
-        const missing = unique.filter((x) => !cache.current.has(`${language}:${x}`));
-        for (let i = 0; i < missing.length; i += 50) {
-          if (languageRef.current !== language) return;
-          const batch = missing.slice(i, i + 50);
-          try {
-            const translated = await translateTexts(batch, language);
-            batch.forEach((original, index) => cache.current.set(`${language}:${original}`, translated[index] ?? original));
-          } catch {
-            batch.forEach((original) => cache.current.set(`${language}:${original}`, original));
-          }
+        const missing = unique.filter((x) => !cache.current!.has(`${language}:${x}`));
+        if (missing.length) {
+          await fetchMissing(missing, language, cache.current!, () => languageRef.current !== language);
+          if (languageRef.current === language) persistLanguageCache(language, cache.current!);
         }
+        if (languageRef.current !== language) return;
         nodes.forEach((node, index) => {
-          if (languageRef.current !== language) return;
-          const translated = cache.current.get(`${language}:${originals[index]}`);
+          const translated = cache.current!.get(`${language}:${originals[index]}`);
           if (translated) node.nodeValue = (node.nodeValue ?? "").replace(originals[index], translated);
         });
 
@@ -85,7 +148,7 @@ export function GlobalLanguageRuntime() {
             }
             const original = originalsForEl.get(attr) ?? value;
             originalsForEl.set(attr, original);
-            const translated = cache.current.get(`${language}:${original}`);
+            const translated = cache.current!.get(`${language}:${original}`);
             if (translated) el.setAttribute(attr, translated);
           }
         });
