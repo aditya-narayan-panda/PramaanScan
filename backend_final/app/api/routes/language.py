@@ -1,20 +1,56 @@
 import json
 import threading
+import requests as _requests
+import deep_translator
 from functools import lru_cache
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from deep_translator import GoogleTranslator
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 
 router = APIRouter(prefix="/language", tags=["language"])
 
-# Google Translate language codes for the Indian-language selector.
+# ---------------------------------------------------------------------------
+# deep_translator issues bare `requests.get(...)` calls with no timeout at
+# all. If Google's free/unofficial translate endpoint is throttled or
+# blocked from this server's IP (common for cloud/datacenter IPs, which is
+# exactly what Render is), a single request can hang far longer than any
+# user will wait - which is what "switching languages is very slow" usually
+# turns out to be in practice. This gives deep_translator's own calls a hard
+# timeout without touching the shared `requests` module used elsewhere in
+# the app (we only replace the `requests` name inside deep_translator's
+# module namespace, not the module itself).
+# ---------------------------------------------------------------------------
+class _TimeoutBoundRequests:
+    def __getattr__(self, name):
+        return getattr(_requests, name)
+
+    def get(self, *args, **kwargs):
+        kwargs.setdefault("timeout", 6)
+        return _requests.get(*args, **kwargs)
+
+
+deep_translator.requests = _TimeoutBoundRequests()
+
+# Google Translate language codes for the Indian-language selector. These
+# must match the codes the frontend's language switcher actually sends.
 GOOGLE_CODES = {
     "hi", "or", "bn", "te", "ta", "mr", "gu", "kn", "ml", "pa", "as",
-    "ur", "sa", "gom", "ne", "doi", "mai", "ks", "mni", "sat", "brx",
+    "ur", "sa", "kok", "ne", "doi", "mai", "ks", "mni", "sat", "brx",
 }
+
+# deep_translator/Google Translate doesn't always use the same code the
+# frontend does - e.g. Google only recognizes Konkani as "gom", not the
+# "kok" code the language switcher sends. Translate requests were silently
+# being skipped for Konkani because of this mismatch. Map here so the
+# frontend's code stays the source of truth for cache keys everywhere else.
+PROVIDER_CODE_ALIASES = {"kok": "gom"}
+
+
+def _provider_code(target: str) -> str:
+    return PROVIDER_CODE_ALIASES.get(target, target)
 
 class TranslateRequest(BaseModel):
     texts: list[str] = Field(default_factory=list, max_length=100)
@@ -73,11 +109,20 @@ def _translate_one(text: str, target: str) -> str:
         return text
 
     try:
-        result = GoogleTranslator(source="en", target=target).translate(text)
+        result = GoogleTranslator(source="en", target=_provider_code(target)).translate(text)
+        if result:
+            return result
+    except Exception as exc:
+        print(f"[language] google translate failed for target={target!r}: {exc}")
+
+    # Google's endpoint is an unofficial scraping target and can be
+    # throttled or blocked outright from some server IPs. Fall back to a
+    # different provider rather than silently showing untranslated English.
+    try:
+        result = MyMemoryTranslator(source="en", target=_provider_code(target)).translate(text)
         return result or text
     except Exception as exc:
-        # Translation is an enhancement; never let it break verification.
-        print(f"[language] translate failed for target={target!r}: {exc}")
+        print(f"[language] mymemory translate failed for target={target!r}: {exc}")
         return text
 
 
@@ -122,7 +167,7 @@ def _translate_chunk(chunk: list[str], target: str) -> list[str] | None:
         return []
     joined = "\n".join(chunk)
     try:
-        result = GoogleTranslator(source="en", target=target).translate(joined)
+        result = GoogleTranslator(source="en", target=_provider_code(target)).translate(joined)
     except Exception as exc:
         print(f"[language] batch translate failed for target={target!r}: {exc}")
         return None
